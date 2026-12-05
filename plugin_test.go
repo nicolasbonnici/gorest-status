@@ -1,77 +1,14 @@
 package status
 
 import (
-	"context"
 	"errors"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gofiber/fiber/v3"
-	"github.com/nicolasbonnici/gorest/database"
+	"github.com/nicolasbonnici/gorest/databasetest"
 )
-
-// mockDatabase implements a minimal database.Database interface for testing
-type mockDatabase struct {
-	pingError error
-	pingCount atomic.Int32
-}
-
-func (m *mockDatabase) Ping(ctx context.Context) error {
-	m.pingCount.Add(1)
-	return m.pingError
-}
-
-func (m *mockDatabase) QueryRow(ctx context.Context, query string, args ...any) database.Row {
-	return nil
-}
-
-func (m *mockDatabase) Query(ctx context.Context, query string, args ...any) (database.Rows, error) {
-	return nil, nil
-}
-
-func (m *mockDatabase) Exec(ctx context.Context, query string, args ...any) (database.Result, error) {
-	return nil, nil
-}
-
-func (m *mockDatabase) Close() error {
-	return nil
-}
-
-func (m *mockDatabase) Dialect() database.Dialect {
-	return nil
-}
-
-func (m *mockDatabase) Begin(ctx context.Context) (database.Tx, error) {
-	return nil, nil
-}
-
-func (m *mockDatabase) Connect(ctx context.Context, connStr string) error {
-	return nil
-}
-
-func (m *mockDatabase) DriverName() string {
-	return "mock"
-}
-
-type mockIntrospector struct{}
-
-func (m *mockIntrospector) LoadSchema(ctx context.Context) ([]database.TableSchema, error) {
-	return nil, nil
-}
-
-func (m *mockIntrospector) GetColumns(ctx context.Context, tableName string) ([]database.Column, error) {
-	return nil, nil
-}
-
-func (m *mockIntrospector) GetRelations(ctx context.Context) ([]database.Relation, error) {
-	return nil, nil
-}
-
-func (m *mockDatabase) Introspector() database.SchemaIntrospector {
-	return &mockIntrospector{}
-}
 
 func TestPlugin_Name(t *testing.T) {
 	plugin := NewPlugin()
@@ -81,10 +18,10 @@ func TestPlugin_Name(t *testing.T) {
 }
 
 func TestPlugin_Initialize(t *testing.T) {
-	plugin := NewPlugin().(*Plugin)
+	plugin := NewPlugin().(*StatusPlugin)
 
 	config := map[string]any{
-		"database": &mockDatabase{},
+		"database": &databasetest.Fake{},
 	}
 
 	err := plugin.Initialize(config)
@@ -99,11 +36,11 @@ func TestPlugin_Initialize(t *testing.T) {
 
 func TestPlugin_StatusCheckWithDatabase(t *testing.T) {
 	app := fiber.New()
-	plugin := NewPlugin().(*Plugin)
+	plugin := NewPlugin().(*StatusPlugin)
 
 	// Initialize with healthy database
 	config := map[string]any{
-		"database": &mockDatabase{pingError: nil},
+		"database": &databasetest.Fake{},
 	}
 	if err := plugin.Initialize(config); err != nil {
 		t.Fatalf("Initialize failed: %v", err)
@@ -125,8 +62,8 @@ func TestPlugin_StatusCheckWithDatabase(t *testing.T) {
 
 func TestPlugin_StatusCheckDatabaseDown(t *testing.T) {
 	app := fiber.New()
-	plugin := &Plugin{
-		db:       &mockDatabase{pingError: errors.New("connection failed")},
+	plugin := &StatusPlugin{
+		db:       &databasetest.Fake{PingErr: errors.New("connection failed")},
 		endpoint: "status",
 		scheme:   "http",
 		host:     "localhost",
@@ -149,7 +86,7 @@ func TestPlugin_StatusCheckDatabaseDown(t *testing.T) {
 
 func TestPlugin_StatusCheckNoDatabase(t *testing.T) {
 	app := fiber.New()
-	plugin := NewPlugin().(*Plugin)
+	plugin := NewPlugin().(*StatusPlugin)
 
 	// Initialize without database
 	config := map[string]any{}
@@ -173,7 +110,7 @@ func TestPlugin_StatusCheckNoDatabase(t *testing.T) {
 
 func TestPlugin_CustomEndpoint(t *testing.T) {
 	app := fiber.New()
-	plugin := NewPlugin().(*Plugin)
+	plugin := NewPlugin().(*StatusPlugin)
 
 	// Initialize with custom endpoint
 	config := map[string]any{
@@ -211,8 +148,8 @@ func TestPlugin_CustomEndpoint(t *testing.T) {
 
 func TestPlugin_HealthCacheCoalescesPings(t *testing.T) {
 	app := fiber.New()
-	db := &mockDatabase{}
-	plugin := NewPlugin().(*Plugin)
+	db := &databasetest.Fake{}
+	plugin := NewPlugin().(*StatusPlugin)
 	if err := plugin.Initialize(map[string]any{"database": db}); err != nil {
 		t.Fatalf("Initialize failed: %v", err)
 	}
@@ -230,15 +167,15 @@ func TestPlugin_HealthCacheCoalescesPings(t *testing.T) {
 		}
 	}
 
-	if got := db.pingCount.Load(); got != 1 {
+	if got := db.Pings(); got != 1 {
 		t.Errorf("expected 1 ping for a burst within TTL, got %d", got)
 	}
 }
 
 func TestPlugin_HealthCacheExpires(t *testing.T) {
 	app := fiber.New()
-	db := &mockDatabase{}
-	plugin := NewPlugin().(*Plugin)
+	db := &databasetest.Fake{}
+	plugin := NewPlugin().(*StatusPlugin)
 	if err := plugin.Initialize(map[string]any{
 		"database":         db,
 		"health_cache_ttl": time.Duration(0),
@@ -259,7 +196,7 @@ func TestPlugin_HealthCacheExpires(t *testing.T) {
 		}
 	}
 
-	if got := db.pingCount.Load(); got != 3 {
+	if got := db.Pings(); got != 3 {
 		t.Errorf("expected 3 pings with caching disabled, got %d", got)
 	}
 }
@@ -321,7 +258,7 @@ func TestPlugin_ServerConfigParsing(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			plugin := NewPlugin().(*Plugin)
+			plugin := NewPlugin().(*StatusPlugin)
 
 			if err := plugin.Initialize(tt.config); err != nil {
 				t.Fatalf("Initialize failed: %v", err)
