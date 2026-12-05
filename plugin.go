@@ -3,6 +3,7 @@ package status
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,14 +17,21 @@ import (
 // probes. It defaults short so a transient outage surfaces almost immediately.
 const defaultHealthCacheTTL = time.Second
 
-// Plugin provides a status check endpoint for health monitoring
-type Plugin struct {
+const modulePath = "github.com/nicolasbonnici/gorest-status"
+
+var (
+	_ plugin.Plugin           = (*StatusPlugin)(nil)
+	_ plugin.EndpointSetup    = (*StatusPlugin)(nil)
+	_ plugin.ManifestProvider = (*StatusPlugin)(nil)
+)
+
+// StatusPlugin provides a status check endpoint for health monitoring
+type StatusPlugin struct {
 	db       database.Database
 	endpoint string
 	scheme   string
 	host     string
 	port     int
-	config   map[string]any
 
 	// healthTTL is the window during which a Ping result is served from cache.
 	// A zero value disables caching so every request pings the database.
@@ -36,75 +44,37 @@ type Plugin struct {
 
 // NewPlugin creates a new instance with default settings
 func NewPlugin() plugin.Plugin {
-	return &Plugin{}
+	return &StatusPlugin{}
 }
 
 // Name returns the plugin identifier
-func (p *Plugin) Name() string {
+func (p *StatusPlugin) Name() string {
 	return "status"
 }
 
 // Initialize configures the plugin with the provided configuration map
-func (p *Plugin) Initialize(config map[string]any) error {
-	p.config = config
-
-	// Log full config for debugging
-	logger.Log.Info("Status plugin Initialize called", "config_keys", getConfigKeys(config))
-
-	if db, ok := config["database"].(database.Database); ok {
-		p.db = db
+func (p *StatusPlugin) Manifest() plugin.Manifest {
+	return plugin.Manifest{
+		Version: plugin.ModuleVersion(modulePath),
+		GoREST:  ">=0.8.0 <0.9.0",
 	}
+}
 
-	p.healthTTL = defaultHealthCacheTTL
-	if ttl, ok := config["health_cache_ttl"].(time.Duration); ok && ttl >= 0 {
-		p.healthTTL = ttl
+// Initialize configures the plugin with the provided configuration map
+func (p *StatusPlugin) Initialize(raw map[string]any) error {
+	cfg, env, err := plugin.DecodeConfig[Config](raw)
+	if err != nil {
+		return err
 	}
-	if endpoint, ok := config["endpoint"].(string); ok {
-		p.endpoint = endpoint
-		logger.Log.Info("Status plugin using custom endpoint from config", "endpoint", endpoint)
-	} else {
-		p.endpoint = "status" // default endpoint
-		logger.Log.Info("Status plugin using default endpoint", "endpoint", p.endpoint)
-	}
-
-	if scheme, ok := config["server_scheme"].(string); ok && scheme != "" {
-		p.scheme = scheme
-	} else {
-		p.scheme = "http" // default scheme
-	}
-
-	if host, ok := config["server_host"].(string); ok && host != "" {
-		p.host = host
-	} else {
-		p.host = "localhost" // default host
-	}
-
-	if port, ok := config["server_port"].(int); ok && port > 0 {
-		p.port = port
-	} else {
-		p.port = 8000 // default port
-	}
-
+	p.db = env.DB
+	p.endpoint = strings.Trim(cfg.Endpoint, "/")
+	p.healthTTL = time.Duration(cfg.HealthCacheTTL)
+	p.scheme, p.host, p.port = cfg.ServerScheme, cfg.ServerHost, cfg.ServerPort
 	return nil
 }
 
-func getConfigKeys(config map[string]any) []string {
-	keys := make([]string, 0, len(config))
-	for k := range config {
-		keys = append(keys, k)
-	}
-	return keys
-}
-
-// Handler returns a no-op middleware handler (status endpoint is registered via SetupEndpoints)
-func (p *Plugin) Handler() fiber.Handler {
-	return func(c fiber.Ctx) error {
-		return c.Next()
-	}
-}
-
 // SetupEndpoints registers the status check HTTP endpoint
-func (p *Plugin) SetupEndpoints(router fiber.Router) error {
+func (p *StatusPlugin) SetupEndpoints(router fiber.Router) error {
 	logger.Log.Debug("Registering status endpoint", "path", "/"+p.endpoint)
 	router.Get("/"+p.endpoint, p.statusCheckHandler())
 
@@ -121,7 +91,7 @@ func (p *Plugin) SetupEndpoints(router fiber.Router) error {
 	return nil
 }
 
-func (p *Plugin) statusCheckHandler() fiber.Handler {
+func (p *StatusPlugin) statusCheckHandler() fiber.Handler {
 	return func(c fiber.Ctx) error {
 		// Perform status check
 		ctx, cancel := context.WithTimeout(c.Context(), 2*time.Second)
@@ -137,7 +107,7 @@ func (p *Plugin) statusCheckHandler() fiber.Handler {
 		}
 
 		if err := p.cachedPing(ctx); err != nil {
-			return c.Status(503).JSON(fiber.Map{
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{
 				"status": "unhealthy",
 				"database": fiber.Map{
 					"status": "down",
@@ -159,7 +129,7 @@ func (p *Plugin) statusCheckHandler() fiber.Handler {
 // within healthTTL. The lock is intentionally held across the Ping so a burst
 // of probes racing an expired entry collapses into a single round-trip: the
 // first goroutine refreshes, the rest observe the fresh entry and return.
-func (p *Plugin) cachedPing(ctx context.Context) error {
+func (p *StatusPlugin) cachedPing(ctx context.Context) error {
 	p.healthMu.Lock()
 	defer p.healthMu.Unlock()
 
